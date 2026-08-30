@@ -4,25 +4,29 @@ import static com.team6560.frc2026.subsystems.flywheel.FlywheelConstants.*;
 
 import com.team6560.frc2026.subsystems.flywheel.Flywheel.Strategy;
 import java.util.ArrayList;
-import java.util.Locale;
 import java.util.List;
+import java.util.Locale;
 import org.littletonrobotics.junction.Logger;
 
 /**
- * Drives the flywheel through a scripted spin-up and a sweep of ball-strike disturbances, once per
- * control strategy, so the three laws can be compared on identical inputs. Simulation only.
+ * Sweeps every control law across a grid of target speeds and disturbance sizes.
+ *
+ * <p>Target speed matters independently of drop size: back-EMF rises with speed, so the voltage
+ * headroom left to recover with shrinks as the target goes up. Simulation only.
  */
 public class FlywheelSimHarness {
-  private static final double SETPOINT = 3200.0;
+  private static final double[] SETPOINTS = {1600, 2400, 3200, 4000};
   private static final double[] DROPS = {50, 150, 300, 500};
   private static final Strategy[] STRATEGIES = {Strategy.LEGACY, Strategy.TUNED, Strategy.BANG_BANG};
 
-  private static final double SPINUP_TIME = 6.0;
+  private static final double MAX_SPINUP = 12.0;
+  private static final double SETTLE_TIME = 0.4;
   private static final double RECOVER_TIME = 1.2;
   private static final double DT = 0.020;
 
   public record Result(
       Strategy strategy,
+      double setpoint,
       double drop,
       double spinupSec,
       double tTo40,
@@ -34,6 +38,7 @@ public class FlywheelSimHarness {
 
   private enum Phase {
     SPINUP,
+    SETTLE,
     RECOVER,
     DONE
   }
@@ -44,10 +49,10 @@ public class FlywheelSimHarness {
 
   private Phase phase = Phase.SPINUP;
   private int strategyIdx = 0;
+  private int setpointIdx = 0;
   private int dropIdx = 0;
   private double phaseTime = 0.0;
   private double spinupMeasured = Double.NaN;
-  private boolean spinupCaptured = false;
 
   private double t40 = Double.NaN;
   private double t19 = Double.NaN;
@@ -61,7 +66,7 @@ public class FlywheelSimHarness {
   public FlywheelSimHarness(Flywheel flywheel, FlywheelIOSim sim) {
     this.flywheel = flywheel;
     this.sim = sim;
-    applyStrategy(0);
+    beginSetpoint();
   }
 
   public boolean isDone() {
@@ -72,11 +77,29 @@ public class FlywheelSimHarness {
     return results;
   }
 
+  private double setpoint() {
+    return SETPOINTS[setpointIdx];
+  }
+
+  /** Electrical power needed just to hold speed, so recovery cost can be reported net of it. */
   private static double holdPower(double wheelRpm) {
     double w = wheelRpmToMotorRadPerSec(wheelRpm);
     double drag = GEARBOX.getTorque(kS / GEARBOX.rOhms) + 0.00056 * w;
     double i = drag / GEARBOX.KtNMPerAmp;
     return (w * kV + i * GEARBOX.rOhms) * i;
+  }
+
+  /** LEGACY runs against the old 50 A/motor cap; the others get the raised 120 A/motor cap. */
+  private void beginSetpoint() {
+    Strategy s = STRATEGIES[strategyIdx];
+    flywheel.setStrategy(s);
+    sim.setStatorLimitTotal(s == Strategy.LEGACY ? 100.0 : STATOR_LIMIT_AMPS * 2.0);
+    sim.reset();
+    targetRpm = 0.0;
+    spinupMeasured = Double.NaN;
+    dropIdx = 0;
+    phase = Phase.SPINUP;
+    phaseTime = 0.0;
   }
 
   public void update() {
@@ -86,19 +109,27 @@ public class FlywheelSimHarness {
 
     Logger.recordOutput("Harness/Phase", phase);
     Logger.recordOutput("Harness/StrategyIndex", strategyIdx);
+    Logger.recordOutput("Harness/SetpointIndex", setpointIdx);
     Logger.recordOutput("Harness/DropIndex", dropIdx);
-    Logger.recordOutput("Harness/PhaseTime", phaseTime);
+    Logger.recordOutput("Harness/TargetRPM", targetRpm);
 
     switch (phase) {
       case SPINUP -> {
-        targetRpm = SETPOINT;
-        // Time the very first spin-up of each strategy - this is the part the offline study
-        // could not exercise, because a disturbance never moves the setpoint.
-        if (!spinupCaptured && dropIdx == 0 && Math.abs(rpm - SETPOINT) < RPM_TOLERANCE) {
+        targetRpm = setpoint();
+        // Always measured from rest, so it is comparable across strategies and targets.
+        if (Math.abs(rpm - setpoint()) < RPM_TOLERANCE) {
           spinupMeasured = phaseTime;
-          spinupCaptured = true;
+          phase = Phase.SETTLE;
+          phaseTime = 0.0;
+        } else if (phaseTime >= MAX_SPINUP) {
+          spinupMeasured = Double.NaN; // never got there
+          phase = Phase.SETTLE;
+          phaseTime = 0.0;
         }
-        if (phaseTime >= SPINUP_TIME) {
+      }
+      case SETTLE -> {
+        targetRpm = setpoint();
+        if (phaseTime >= SETTLE_TIME) {
           sim.applyDisturbance(DROPS[dropIdx]);
           sim.resetEnergy();
           phase = Phase.RECOVER;
@@ -112,10 +143,10 @@ public class FlywheelSimHarness {
         }
       }
       case RECOVER -> {
-        double err = Math.abs(rpm - SETPOINT);
+        double err = Math.abs(rpm - setpoint());
         if (Double.isNaN(t40) && err <= 40.0) t40 = phaseTime;
         if (Double.isNaN(t19) && err <= 19.0) t19 = phaseTime;
-        overshoot = Math.max(overshoot, rpm - SETPOINT);
+        overshoot = Math.max(overshoot, rpm - setpoint());
         if (phaseTime > RECOVER_TIME - 0.2) {
           rippleLo = Math.min(rippleLo, rpm);
           rippleHi = Math.max(rippleHi, rpm);
@@ -124,11 +155,12 @@ public class FlywheelSimHarness {
           results.add(
               new Result(
                   STRATEGIES[strategyIdx],
+                  setpoint(),
                   DROPS[dropIdx],
                   spinupMeasured,
                   t40,
                   t19,
-                  sim.getEnergyJoules() - holdPower(SETPOINT) * RECOVER_TIME,
+                  sim.getEnergyJoules() - holdPower(setpoint()) * RECOVER_TIME,
                   overshoot,
                   peakStator,
                   rippleHi - rippleLo));
@@ -142,55 +174,69 @@ public class FlywheelSimHarness {
 
   private void advance() {
     dropIdx++;
-    phase = Phase.SPINUP;
-    phaseTime = 0.0;
-    if (dropIdx >= DROPS.length) {
-      dropIdx = 0;
+    if (dropIdx < DROPS.length) {
+      // Wheel is already at speed; no need to spin up again for the next drop.
+      phase = Phase.SETTLE;
+      phaseTime = 0.0;
+      return;
+    }
+    setpointIdx++;
+    if (setpointIdx >= SETPOINTS.length) {
+      setpointIdx = 0;
       strategyIdx++;
-      spinupCaptured = false;
-      spinupMeasured = Double.NaN;
       if (strategyIdx >= STRATEGIES.length) {
         phase = Phase.DONE;
         return;
       }
-      applyStrategy(strategyIdx);
     }
-  }
-
-  /** LEGACY runs against the old 50 A/motor cap; the others get the raised 120 A/motor cap. */
-  private void applyStrategy(int idx) {
-    Strategy s = STRATEGIES[idx];
-    flywheel.setStrategy(s);
-    sim.setStatorLimitTotal(s == Strategy.LEGACY ? 100.0 : STATOR_LIMIT_AMPS * 2.0);
-    sim.reset();
-    targetRpm = 0.0;
+    beginSetpoint();
   }
 
   public String summary() {
     StringBuilder sb = new StringBuilder();
-    sb.append("\n===== FLYWHEEL SIM SWEEP  (setpoint ")
-        .append((int) SETPOINT)
-        .append(" RPM, wheel MOI ")
-        .append(WHEEL_MOI)
-        .append(" kg*m^2) =====\n");
     sb.append(
         String.format(
             Locale.ROOT,
-            "%-11s %6s %8s %9s %9s %10s %9s %8s%n",
-            "strategy", "drop", "spinup", "t->40rpm", "t->19rpm", "excess J", "overshoot", "ripple"));
-    for (Result r : results) {
+            "%n===== FLYWHEEL SIM SWEEP  (wheel MOI %.3f kg*m^2) =====%n",
+            WHEEL_MOI));
+
+    for (double sp : SETPOINTS) {
+      sb.append(String.format(Locale.ROOT, "%n--- target %.0f RPM", sp));
+      for (Strategy st : STRATEGIES) {
+        results.stream()
+            .filter(r -> r.setpoint() == sp && r.strategy() == st)
+            .findFirst()
+            .ifPresent(
+                r ->
+                    sb.append(
+                        String.format(
+                            Locale.ROOT,
+                            "   %s spin-up %s",
+                            st,
+                            Double.isNaN(r.spinupSec())
+                                ? ">12s"
+                                : String.format(Locale.ROOT, "%.2fs", r.spinupSec()))));
+      }
+      sb.append(String.format(Locale.ROOT, " ---%n"));
       sb.append(
           String.format(
               Locale.ROOT,
-              "%-11s %6.0f %7.2fs %8s %9s %10.1f %9.1f %8.1f%n",
-              r.strategy(),
-              r.drop(),
-              r.spinupSec(),
-              Double.isNaN(r.tTo40()) ? "--" : String.format(Locale.ROOT, "%.0fms", r.tTo40() * 1000),
-              Double.isNaN(r.tTo19()) ? "--" : String.format(Locale.ROOT, "%.0fms", r.tTo19() * 1000),
-              r.excessJoules(),
-              r.overshoot(),
-              r.ripple()));
+              "%-11s %6s %9s %9s %9s %10s %8s%n",
+              "strategy", "drop", "t->40rpm", "t->19rpm", "excess J", "overshoot", "ripple"));
+      for (Result r : results) {
+        if (r.setpoint() != sp) continue;
+        sb.append(
+            String.format(
+                Locale.ROOT,
+                "%-11s %6.0f %9s %9s %9.1f %10.1f %8.1f%n",
+                r.strategy(),
+                r.drop(),
+                Double.isNaN(r.tTo40()) ? "--" : String.format(Locale.ROOT, "%.0fms", r.tTo40() * 1000),
+                Double.isNaN(r.tTo19()) ? "--" : String.format(Locale.ROOT, "%.0fms", r.tTo19() * 1000),
+                r.excessJoules(),
+                r.overshoot(),
+                r.ripple()));
+      }
     }
     return sb.toString();
   }

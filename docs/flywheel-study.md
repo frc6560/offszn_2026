@@ -28,14 +28,53 @@ tolerance reports `atTarget()` long before the wheel is actually there.
 
 ## Results
 
-Setpoint 3200 RPM, from `FlywheelSimHarness`. LEGACY runs against the old 50 A/motor cap; TUNED and
-BANG_BANG get the raised 120 A/motor cap.
+`FlywheelSimHarness` sweeps 3 control laws x 4 target speeds x 4 disturbance sizes. LEGACY runs
+against the old 50 A/motor cap; TUNED and BANG_BANG get the raised 120 A/motor cap.
 
-| strategy | spin-up | 300 RPM drop -> +/-19 | 500 RPM drop -> +/-19 | overshoot | ripple |
-|---|---|---|---|---|---|
-| LEGACY (kP 0.6, 200 RPM deadband, 50 A) | 3.90 s | 760 ms | 1000 ms | 0 | <4 RPM |
-| TUNED (kP 2.0, rate limiter, 120 A) | 2.04 s | 280 ms | 420 ms | **0** | **0** |
-| BANG_BANG (MA's 2x feedforward, 120 A) | 2.06 s | 240 ms | 380 ms | 24 RPM | ~20 RPM |
+### Recovery from a 500 RPM drop, time to +/-19 RPM
+
+| target | LEGACY | TUNED | BANG_BANG |
+|---|---|---|---|
+| 1600 RPM | 840 ms | 340 ms | 280 ms |
+| 2400 RPM | 900 ms | 380 ms | 340 ms |
+| 3200 RPM | 1000 ms | 420 ms | 380 ms |
+| 4000 RPM | 1140 ms | 500 ms | 440 ms |
+
+### Spin-up from rest
+
+| target | LEGACY | TUNED |
+|---|---|---|
+| 1600 RPM | 1.98 s | 0.86 s |
+| 2400 RPM | 2.88 s | 1.40 s |
+| 3200 RPM | 3.86 s | 2.04 s |
+| 4000 RPM | 4.86 s | 2.80 s |
+
+### Overshoot and steady-state ripple (all targets, all drops)
+
+| | overshoot | ripple |
+|---|---|---|
+| LEGACY | 0 | 0.1 - 3.8 RPM |
+| TUNED | **0** | **0.0 RPM** |
+| BANG_BANG | 21 - 31 RPM | 8 - 29 RPM |
+
+## What target speed changes
+
+Everything slows down as the target rises, because back-EMF grows with speed and eats the voltage
+left to recover with. At 4000 RPM the motor generates ~6.4 V against a ~12.4 V bus, leaving half
+the headroom available at 1600 RPM.
+
+**LEGACY degrades worst on small drops.** Time to +/-19 after a 50 RPM drop goes 260 -> 320 -> 380
+-> 540 ms across the four targets, more than doubling. Small drops stay inside the 200 RPM deadband
+so they are pure PID, and the feedforward does not model viscous drag - so kP has to cover a
+residual that grows with speed, and the settling floor rises with it.
+
+**Bang-bang's overshoot *falls* with speed** (31 -> 21 RPM), which is counterintuitive until you
+check which limit binds. At 1600 RPM the 2x-feedforward request is what constrains current. At
+4000 RPM, 2x feedforward is 13 V - more than the bus - so the supply limit binds first and the
+effective overdrive shrinks. The chatter never goes away though; ripple stays 8-29 RPM everywhere.
+
+**TUNED and BANG_BANG converge as speed rises.** Bang-bang's edge shrinks from 18% at 1600 RPM to
+12% at 4000, while its 20-30 RPM overshoot and permanent ripple stay. That is why we shipped TUNED.
 
 **Bang-bang is marginally faster and materially less consistent.** Its 50 Hz decision rate produces
 a permanent limit cycle of roughly 20 RPM - not a settling transient, it never goes away. That is
